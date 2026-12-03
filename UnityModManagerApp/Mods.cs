@@ -5,6 +5,10 @@ using System.Linq;
 using System.Windows.Forms;
 using Newtonsoft.Json;
 using Ionic.Zip;
+using UnityModManagerNet.ConsoleInstaller;
+using HarmonyLib;
+using System.Net;
+using System.Security.Policy;
 
 namespace UnityModManagerNet.Installer
 {
@@ -130,7 +134,7 @@ namespace UnityModManagerNet.Installer
             }
         }
 
-        private void UninstallMod(string name)
+        private void UninstallMod(ModInfo modInfo)
         {
             if (selectedGame == null)
             {
@@ -145,24 +149,22 @@ namespace UnityModManagerNet.Installer
                 return;
             }
 
-            var modPath = Path.Combine(modsPath, name);
-
-            if (Directory.Exists(modPath))
+            if (Directory.Exists(modInfo.Path))
             {
                 try
                 {
-                    Directory.Delete(modPath, true);
-                    Log.Print($"Deleting '{name}' - SUCCESS.");
+                    Directory.Delete(modInfo.Path, true);
+                    Log.Print($"Deleting '{modInfo.Id}' - SUCCESS.");
                 }
                 catch (Exception ex)
                 {
                     Log.Print(ex.Message);
-                    Log.Print($"Error when uninstalling '{name}'.");
+                    Log.Print($"Error when uninstalling '{modInfo.Id}'.");
                 }
             }
             else
             {
-                Log.Print($"Directory '{modPath}' - not found.");
+                Log.Print($"Directory '{modInfo.Path}' - not found.");
             }
 
             ReloadMods();
@@ -206,29 +208,43 @@ namespace UnityModManagerNet.Installer
 
             try
             {
-                foreach(var e in zip.EntriesSorted)
+                var modInfo = ReadModInfoFromZip(zip);
+                if (modInfo == null)
                 {
-                    if (e.IsDirectory)
-                        continue;
-
-                    var filepath = Path.Combine(modsPath, e.FileName);
-                    if (File.Exists(filepath))
+                    Log.Print($"{Path.GetFileName(zip.Name)} is not supported. Make sure it is created for UnityModManager.");
+                    return;
+                }
+                var modInstalled = mods.Find(x => x.Id == modInfo.Id && x.Status == ModStatus.Installed);
+                var modPath = modInstalled ? modInstalled.Path : Path.Combine(modsPath, modInfo.Id);
+                var replaceModDir = "";
+                if (zip.EntriesSorted.Count(x => x.FileName.Equals(selectedGame.ModInfo, StringComparison.CurrentCultureIgnoreCase)) == 0)
+                {
+                    modPath = modsPath;
+                    if (modInstalled)
                     {
-                        File.Delete(filepath);
+                        replaceModDir = modInstalled.Path.Split(Path.DirectorySeparatorChar).Last();
                     }
                 }
-                foreach(var entry in zip.EntriesSorted)
+                
+                foreach (var entry in zip.EntriesSorted)
                 {
+                    var filename = entry.FileName;
+                    if (!string.IsNullOrEmpty(replaceModDir))
+                    {
+                        var pos = filename.IndexOf(Path.AltDirectorySeparatorChar);
+                        filename = replaceModDir + filename.Substring(pos, filename.Length - pos);
+                    }
                     if (entry.IsDirectory)
                     {
-                        Directory.CreateDirectory(Path.Combine(modsPath, entry.FileName));
-                    } else
+                        Directory.CreateDirectory(Path.Combine(modPath, filename));
+                    }
+                    else
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(modsPath, entry.FileName)));
-                        using (FileStream fs = new FileStream(Path.Combine(modsPath, entry.FileName), FileMode.Create, FileAccess.Write))
+                        Directory.CreateDirectory(Path.Combine(modPath, Path.GetDirectoryName(filename)));
+                        using (FileStream fs = new FileStream(Path.Combine(modPath, filename), FileMode.Create, FileAccess.Write))
                         {
                             entry.Extract(fs);
-                        }                       
+                        }
                     }
                 }
                 Log.Print($"Unpacking '{Path.GetFileName(zip.Name)}' - SUCCESS.");
@@ -307,7 +323,7 @@ namespace UnityModManagerNet.Installer
                     modInfo.AvailableVersions.Add(modInfo.ParsedVersion, filepath);
                     mods.Add(modInfo);
                 }
-                else 
+                else
                 {
                     if (!mods[index].AvailableVersions.ContainsKey(modInfo.ParsedVersion))
                     {
@@ -342,6 +358,10 @@ namespace UnityModManagerNet.Installer
                     else if (web > modInfo.ParsedVersion && web > local)
                     {
                         status = string.IsNullOrEmpty(release.DownloadUrl) ? $"Available {web}" : $"Download {web}";
+                    }
+                    else if (nexusUpdates.TryGetValue(modInfo, out var nexusVersion) && nexusVersion > modInfo.ParsedVersion)
+                    {
+                        status = $"Available {nexusVersion}";
                     }
                     else
                     {
@@ -408,7 +428,7 @@ namespace UnityModManagerNet.Installer
             {
                 foreach (ZipEntry e in zip)
                 {
-                    if (e.FileName.EndsWith(selectedGame.ModInfo, StringComparison.InvariantCultureIgnoreCase))
+                    if (Path.GetFileName(e.FileName).Equals(selectedGame.ModInfo, StringComparison.InvariantCultureIgnoreCase))
                     {
                         using (var s = new StreamReader(e.OpenReader()))
                         {
@@ -439,6 +459,9 @@ namespace UnityModManagerNet.Installer
             updateToolStripMenuItem.Visible = false;
             revertToolStripMenuItem.Visible = false;
             wwwToolStripMenuItem1.Visible = false;
+            openFolderToolStripMenuItem.Visible = false;
+            checkToolStripMenuItem.Visible = false;
+            deleteToolStripMenuItem.Visible = false;
 
             var modInfo = selectedMod;
             if (!modInfo)
@@ -450,6 +473,12 @@ namespace UnityModManagerNet.Installer
             if (modInfo.Status == ModStatus.Installed)
             {
                 uninstallToolStripMenuItem.Visible = true;
+                openFolderToolStripMenuItem.Visible = true;
+
+                if (!string.IsNullOrEmpty(param.APIkey) && !string.IsNullOrEmpty(modInfo.HomePage) && Utils.ParseNexusUrl(modInfo.HomePage, out _, out _))
+                {
+                    checkToolStripMenuItem.Visible = true;
+                }
 
                 Version inRepository = new Version();
                 if (repositories.ContainsKey(selectedGame))
@@ -466,7 +495,7 @@ namespace UnityModManagerNet.Installer
                         }
                     }
                 }
-                
+
                 var newest = modInfo.AvailableVersions.Keys.Max(x => x);
                 if (newest != null && newest > modInfo.ParsedVersion && inRepository <= newest)
                 {
@@ -483,6 +512,10 @@ namespace UnityModManagerNet.Installer
             else if (modInfo.Status == ModStatus.NotInstalled)
             {
                 installToolStripMenuItem.Visible = true;
+                if (modInfo.AvailableVersions.Count > 0)
+                {
+                    deleteToolStripMenuItem.Visible = true;
+                }
             }
 
             if (!string.IsNullOrEmpty(modInfo.HomePage))
@@ -514,7 +547,7 @@ namespace UnityModManagerNet.Installer
                     var release = repositories[selectedGame].FirstOrDefault(x => x.Id == modInfo.Id);
                     if (release != null && !string.IsNullOrEmpty(release.DownloadUrl) && !string.IsNullOrEmpty(release.Version) && modInfo.AvailableVersions.All(x => x.Key < Utils.ParseVersion(release.Version)))
                     {
-                        var downloadForm = new DownloadForm(release);
+                        var downloadForm = new DownloadMod(release);
                         var result = downloadForm.ShowDialog();
                         if (result == DialogResult.OK)
                         {
@@ -534,7 +567,7 @@ namespace UnityModManagerNet.Installer
             var modInfo = selectedMod;
             if (modInfo)
             {
-                UninstallMod(modInfo.Id);
+                UninstallMod(modInfo);
             }
         }
 
@@ -546,6 +579,7 @@ namespace UnityModManagerNet.Installer
                 var previous = modInfo.AvailableVersions.Where(x => x.Key < modInfo.ParsedVersion).OrderByDescending(x => x.Key).FirstOrDefault();
                 if (!string.IsNullOrEmpty(previous.Value))
                 {
+                    UninstallMod(modInfo);
                     InstallMod(previous.Value);
                 }
             }
@@ -557,6 +591,44 @@ namespace UnityModManagerNet.Installer
             if (modInfo)
             {
                 System.Diagnostics.Process.Start(modInfo.HomePage);
+            }
+        }
+
+        private void openFolderToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            var modInfo = selectedMod;
+            if (modInfo)
+            {
+                System.Diagnostics.Process.Start(modInfo.Path);
+            }
+        }
+
+        private void checkToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            CheckNexus(selectedMod);
+            RefreshModList();
+        }
+
+        private void deleteToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            var modInfo = selectedMod;
+            if (modInfo)
+            {
+                try
+                {
+                    var local = modInfo.AvailableVersions.FirstOrDefault();
+                    if (!string.IsNullOrEmpty(local.Value))
+                    {
+                        Directory.Delete(Directory.GetParent(local.Value).FullName, true);
+                        Log.Print($"Removing '{Directory.GetParent(local.Value).FullName}' - SUCCESS.");
+                        RefreshModList();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Print(ex.Message);
+                    Log.Print($"Error when removing '{modInfo.Id}'.");
+                }
             }
         }
     }

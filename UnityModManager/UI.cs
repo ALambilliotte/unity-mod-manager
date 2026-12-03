@@ -15,6 +15,8 @@ namespace UnityModManagerNet
         {
             internal static bool Load()
             {
+                if (Instance) return true;
+
                 try
                 {
                     new GameObject(typeof(UI).FullName, typeof(UI));
@@ -48,6 +50,9 @@ namespace UnityModManagerNet
             private static GUIStyle status = null;
             private static GUIStyle www = null;
             private static GUIStyle updates = null;
+            private static GUIStyle question = null;
+
+            private static GUIStyle tooltipBox = null;
 
             private bool mFirstLaunched = false;
             private bool mInit = false;
@@ -60,21 +65,46 @@ namespace UnityModManagerNet
             private Vector2 mExpectedWindowSize = Vector2.zero;
             private Resolution mCurrentResolution;
 
+            private GUIContent mTooltip = null;
+
             private float mUIScale = 1f;
             private float mExpectedUIScale = 1f;
             private bool mUIScaleChanged;
+
+            private string[] mOSfonts = null;
+            private string mDefaultFont = "Arial";
+            private int mSelectedFont;
+            private string mModFilter = "";
 
             public int globalFontSize = 13;
 
             private void Awake()
             {
+                Logger.Log("Spawning.");
+
                 mInstance = this;
                 DontDestroyOnLoad(this);
                 mWindowSize = ClampWindowSize(new Vector2(Params.WindowWidth, Params.WindowHeight));
                 mExpectedWindowSize = mWindowSize;
-                mUIScale = Mathf.Clamp(Params.UIScale, 0.5f, 2f);
+                mUIScale = Mathf.Clamp(Params.UIScale, 0.5f, 5f);
                 mExpectedUIScale = mUIScale;
                 Textures.Init();
+                
+                mOSfonts = Font.GetOSInstalledFontNames();
+                if (mOSfonts.Length == 0)
+                {
+                    Logger.Error("No compatible font found in OS. If you play through Wine, install winetricks allfonts.");
+                    OpenUnityFileLog();
+                }
+                else
+                {
+                    if (string.IsNullOrEmpty(Params.UIFont))
+                        Params.UIFont = mDefaultFont;
+                    if (!mOSfonts.Contains(Params.UIFont))
+                        Params.UIFont = mOSfonts.First();
+
+                    mSelectedFont = Array.IndexOf(mOSfonts, Params.UIFont);
+                }
 
                 var harmony = new HarmonyLib.Harmony("UnityModManager.UI");
                 var original = typeof(Screen).GetMethod("set_lockCursor");
@@ -89,7 +119,7 @@ namespace UnityModManagerNet
                 {
                     FirstLaunch();
                 }
-                if (Params.CheckUpdates == 1)
+                if (Params.CheckUpdates == 2 || Params.CheckUpdates == 1 && Params.LastUpdateCheck.DayOfYear != DateTime.Now.DayOfYear)
                 {
                     CheckModUpdates();
                 }
@@ -97,6 +127,7 @@ namespace UnityModManagerNet
 
             private void OnDestroy()
             {
+                Logger.Log("Destroying when exit.");
                 SaveSettingsAndParams();
                 Logger.WriteBuffers();
             }
@@ -107,6 +138,15 @@ namespace UnityModManagerNet
                 {
                     Cursor.lockState = CursorLockMode.None;
                     Cursor.visible = true;
+                }
+
+                try
+                {
+                    KeyBinding.BindKeyboard();
+                }
+                catch (Exception e)
+                {
+                    Logger.LogException("BindKeyboard", e);
                 }
 
                 var deltaTime = Time.deltaTime;
@@ -125,14 +165,38 @@ namespace UnityModManagerNet
                     }
                 }
 
-                if (Params.Hotkey.Up() || Input.GetKeyUp(KeyCode.F10) && KeyBinding.Ctrl())
+                if (Params.Hotkey.Up() || Param.DefaultHotkey.Up())
                 {
                     ToggleWindow();
                 }
 
-                if (mOpened && Input.GetKey(KeyCode.Escape))
+                if (mOpened && Param.EscapeHotkey.Up())
                 {
                     ToggleWindow();
+                }
+
+                foreach (var mod in modEntries)
+                {
+                    if (mod.Active && mod.Hotkey.Up())
+                    {
+                        if (tabId == 0 && mOpened == true && mModFilter == mod.Info.DisplayName)
+                        {
+                            ToggleWindow(false);
+                        }
+                        else
+                        {
+                            tabId = 0;
+                            mModFilter = mod.Info.DisplayName;
+                            ToggleWindow(true);
+                            var index = modEntries.FindIndex(x => x.Info.Id == mod.Info.Id);
+                            if (index >= 0 && ShowModSettings != index)
+                            {
+                                ShowModSettings = index;
+                            }
+                        }
+                        
+                        break;
+                    }
                 }
             }
 
@@ -188,19 +252,23 @@ namespace UnityModManagerNet
                 h1.normal.textColor = Color.white;
                 h1.fontStyle = FontStyle.Bold;
                 h1.alignment = TextAnchor.MiddleCenter;
+                h1.clipping = TextClipping.Overflow;
 
                 h2 = new GUIStyle();
                 h2.name = "umm h2";
                 h2.normal.textColor = new Color(0.6f, 0.91f, 1f);
                 h2.fontStyle = FontStyle.Bold;
+                h2.clipping = TextClipping.Overflow;
 
                 bold = new GUIStyle(GUI.skin.label);
                 bold.name = "umm bold";
                 bold.normal.textColor = Color.white;
                 bold.fontStyle = FontStyle.Bold;
+                bold.clipping = TextClipping.Overflow;
 
                 button = new GUIStyle(GUI.skin.button);
                 button.name = "umm button";
+                button.clipping = TextClipping.Overflow;
 
                 settings = new GUIStyle();
                 settings.alignment = TextAnchor.MiddleCenter;
@@ -217,11 +285,27 @@ namespace UnityModManagerNet
                 updates = new GUIStyle();
                 updates.alignment = TextAnchor.MiddleCenter;
                 updates.stretchHeight = true;
+
+                question = new GUIStyle();
+
+                tooltipBox = new GUIStyle();
+                tooltipBox.alignment = TextAnchor.MiddleCenter;
+                tooltipBox.normal.textColor = Color.white;
+                tooltipBox.normal.background = Textures.Tooltip;
+                tooltipBox.normal.background.SetPixels32(new Color32[4].Select(x => x = new Color32(30, 30, 30, 255)).ToArray());
+                tooltipBox.normal.background.Apply();
+                tooltipBox.hover = tooltipBox.normal;
+                tooltipBox.border.left = 2;
+                tooltipBox.border.right = 2;
+                tooltipBox.border.top = 2;
+                tooltipBox.border.bottom = 2;
+                tooltipBox.richText = true;
             }
 
             private void ScaleGUI()
             {
-                GUI.skin.font = Font.CreateDynamicFontFromOSFont(new[] { "Arial" }, Scale(globalFontSize));
+                GUI.skin.font = Font.CreateDynamicFontFromOSFont(Params.UIFont, Scale(globalFontSize));
+                GUI.skin.label.clipping = TextClipping.Overflow;
                 GUI.skin.button.padding = new RectOffset(Scale(10), Scale(10), Scale(3), Scale(3));
                 //GUI.skin.button.margin = RectOffset(Scale(4), Scale(2));
 
@@ -239,9 +323,9 @@ namespace UnityModManagerNet
 
                 window.padding = RectOffset(Scale(5));
                 h1.fontSize = Scale(16);
-                h1.margin = RectOffset(Scale(0), Scale(5));
+                h1.margin = RectOffset(0, Scale(5));
                 h2.fontSize = Scale(13);
-                h2.margin = RectOffset(Scale(0), Scale(3));
+                h2.margin = RectOffset(0, Scale(3));
                 button.fontSize = Scale(13);
                 button.padding = RectOffset(Scale(30), Scale(5));
 
@@ -254,6 +338,9 @@ namespace UnityModManagerNet
                 www.fixedHeight = Scale(iconHeight);
                 updates.fixedWidth = Scale(26);
                 updates.fixedHeight = Scale(iconHeight);
+                question.fixedWidth = Scale(10);
+                question.fixedHeight = Scale(11);
+                question.margin = RectOffset(0, 9);
 
                 mColumns.Clear();
                 foreach (var column in mOriginColumns)
@@ -271,25 +358,39 @@ namespace UnityModManagerNet
                     ScaleGUI();
                 }
 
-                var toRemove = new List<PopupToggleGroup_GUI>(0);
                 bool anyRendered = false;
-                foreach (var item in PopupToggleGroup_GUI.mList)
+                if (mPopupList.Count > 0)
                 {
-                    item.mDestroyCounter.Add(Time.frameCount);
-                    if (item.mDestroyCounter.Count > 1)
+                    var toRemove = new List<PopupWindow>(0);
+                    foreach (var item in mPopupList)
                     {
-                        toRemove.Add(item);
-                        continue;
+                        item.DestroyCounter.Add(Time.frameCount);
+                        if (item.DestroyCounter.Count > 1)
+                        {
+                            toRemove.Add(item);
+                            continue;
+                        }
+                        if (item.Opened && !anyRendered)
+                        {
+                            item.Render();
+                            anyRendered = true;
+                        }
                     }
-                    if (item.Opened && !anyRendered)
+                    foreach (var item in toRemove)
                     {
-                        item.Render();
-                        anyRendered = true;
+                        mPopupList.Remove(item);
                     }
                 }
-                foreach (var item in toRemove)
+
+                if (Window_GUI.mList.Count > 0)
                 {
-                    PopupToggleGroup_GUI.mList.Remove(item);
+                    foreach (var item in Window_GUI.mList)
+                    {
+                        if (item.Opened)
+                        {
+                            item.Render();
+                        }
+                    }
                 }
 
                 if (mOpened)
@@ -309,6 +410,8 @@ namespace UnityModManagerNet
                     GUI.backgroundColor = Color.white;
                     GUI.color = Color.white;
                     mWindowRect = GUILayout.Window(0, mWindowRect, WindowFunction, "", window, GUILayout.Height(mWindowSize.y));
+                    mWindowRect.x = (int)mWindowRect.x;
+                    mWindowRect.y = (int)mWindowRect.y;
                     GUI.backgroundColor = backgroundColor;
                     GUI.color = color;
                 }
@@ -351,6 +454,7 @@ namespace UnityModManagerNet
             private List<Column> mColumns = new List<Column>();
 
             private Vector2[] mScrollPosition = new Vector2[0];
+            private Vector2 mScrollPositionMax = new Vector2();
 
             private int mPreviousShowModSettings = -1;
             private int mShowModSettings = -1;
@@ -422,40 +526,56 @@ namespace UnityModManagerNet
                 return (int)(value * Instance.mUIScale);
             }
 
-            private float Scale(float value)
+            public static float Scale(float value)
             {
                 if (!Instance)
                     return value;
-                return value * mUIScale;
+                return value * Instance.mUIScale;
             }
 
             private void CalculateWindowPos()
             {
                 mWindowSize = ClampWindowSize(mWindowSize);
-                mWindowRect = new Rect((Screen.width - mWindowSize.x) / 2f, (Screen.height - mWindowSize.y) / 2f, 0, 0);
+                mWindowRect = new Rect((Screen.width - (int)mWindowSize.x) / 2, (Screen.height - (int)mWindowSize.y) / 2f, 0, 0);
             }
 
             private Vector2 ClampWindowSize(Vector2 orig)
             {
-                return new Vector2(Mathf.Clamp(orig.x, Mathf.Min(960, Screen.width), Screen.width), Mathf.Clamp(orig.y, Mathf.Min(720, Screen.height), Screen.height));
+                return new Vector2(Mathf.Clamp((int)orig.x, Mathf.Min(960, Screen.width), Screen.width), Mathf.Clamp((int)orig.y, Mathf.Min(720, Screen.height), Screen.height));
             }
 
             private void WindowFunction(int windowId)
             {
-                if (Input.GetKey(KeyCode.LeftControl))
-                    GUI.DragWindow(mWindowRect);
+                if (Event.current.type == EventType.Repaint)
+                    mTooltip = null;
+
+                if (KeyBinding.Ctrl())
+                    GUI.DragWindow(new Rect(0, 0, 10000, 10000));
+                GUI.DragWindow(new Rect(0, 0, 10000, 20));
 
                 UnityAction buttons = () => { };
 
                 GUILayout.Label("Mod Manager " + version, h1);
 
                 GUILayout.Space(3);
+                GUILayout.BeginHorizontal();
                 int tab = tabId;
                 tab = GUILayout.Toolbar(tab, tabs, button, GUILayout.ExpandWidth(false));
                 if (tab != tabId)
                 {
                     tabId = tab;
                 }
+                GUILayout.FlexibleSpace();
+                if (tabId == 0)
+                {
+                    GUILayout.Label("Filter:");
+                    mModFilter = GUILayout.TextField(mModFilter, GUILayout.Width(Scale(150)), GUILayout.Height(Scale(20)));
+                    if (GUILayout.Button("X", button, GUILayout.Width(Scale(20)), GUILayout.Height(Scale(20))))
+                    {
+                        mModFilter = "";
+                    }
+                }
+                GUILayout.EndHorizontal();
 
                 GUILayout.Space(5);
 
@@ -479,6 +599,24 @@ namespace UnityModManagerNet
 
                 buttons();
                 GUILayout.EndHorizontal();
+
+                if (mTooltip != null && Event.current.type == EventType.Repaint)
+                {
+                    var size =  tooltipBox.CalcSize(mTooltip) + Vector2.one * 10;
+                    var pos = Event.current.mousePosition;
+                    if (size.x + pos.x < mWindowRect.width)
+                    {
+                        GUI.Box(new Rect(pos.x + 20, pos.y - 25, size.x, size.y), mTooltip.text, tooltipBox);
+                    }
+                    else
+                    {
+                        GUI.Box(new Rect(pos.x - size.x, pos.y - 25, size.x, size.y), mTooltip.text, tooltipBox);
+                    }
+                }
+                else
+                {
+                    GUI.Box(new Rect(-9999, 0, 0, 0), "");
+                }
             }
 
             static List<string> mJoinList = new List<string>();
@@ -516,6 +654,13 @@ namespace UnityModManagerNet
 
                             for (int i = 0, c = mods.Count; i < c; i++)
                             {
+                                if (!string.IsNullOrEmpty(mModFilter))
+                                {
+                                    if (!mods[i].Info.DisplayName.ToLower().Contains(mModFilter.ToLower()))
+                                    {
+                                        continue;
+                                    }
+                                }
                                 int col = -1;
                                 GUILayout.BeginVertical("box");
                                 GUILayout.BeginHorizontal();
@@ -579,11 +724,20 @@ namespace UnityModManagerNet
                                 {
                                     GUILayout.BeginHorizontal(colWidth[++col]);
                                     mJoinList.Clear();
+                                    if (!string.IsNullOrEmpty(mods[i].CustomRequirements))
+                                    {
+                                        mJoinList.Add(mods[i].CustomRequirements);
+                                    }
                                     foreach (var item in mods[i].Requirements)
                                     {
                                         var id = item.Key;
-                                        var mod = FindMod(id);
-                                        mJoinList.Add(((mod == null || item.Value != null && item.Value > mod.Version || !mod.Active) && mods[i].Active) ? "<color=\"#CD5C5C\">" + id + "</color> " : id);
+                                        var ver = item.Value;
+                                        var foundMod = FindMod(id);
+                                        mJoinList.Add(
+                                            foundMod == null ? "<color=\"#CD5C5C\">" + id + " (Missing)</color> " : 
+                                            !foundMod.Active ? "<color=\"#CD5C5C\">" + id + " (Inactive)</color> " : 
+                                            (ver != null && ver > foundMod.Version) ? "<color=\"#CD5C5C\">" + id + " (Outdated)</color> " : 
+                                            id);
                                     }
                                     GUILayout.Label(string.Join(", ", mJoinList.ToArray()));
                                     GUILayout.EndHorizontal();
@@ -718,6 +872,12 @@ namespace UnityModManagerNet
 
                     case "Logs":
                         {
+                            var scrollToBottom = false;
+                            if (Event.current.type == EventType.repaint)
+                            {
+                                scrollToBottom = mScrollPositionMax == mScrollPosition[tabId];
+                            }
+
                             mScrollPosition[tabId] = GUILayout.BeginScrollView(mScrollPosition[tabId], minWidth);
 
                             GUILayout.BeginVertical("box");
@@ -728,7 +888,26 @@ namespace UnityModManagerNet
                             }
 
                             GUILayout.EndVertical();
+
+                            var verticalHeight = 0f;
+                            if (Event.current.type == EventType.repaint)
+                            {
+                                Rect r = GUILayoutUtility.GetLastRect();
+                                verticalHeight = r.height + r.y * 2;
+                            }
+
                             GUILayout.EndScrollView();
+
+                            if (Event.current.type == EventType.repaint)
+                            {
+                                Rect r = GUILayoutUtility.GetLastRect();
+                                mScrollPositionMax = new Vector2(0, verticalHeight - r.height);
+
+                                if (scrollToBottom)
+                                {
+                                    mScrollPosition[tabId] = mScrollPositionMax;
+                                }
+                            }
 
                             buttons += delegate
                             {
@@ -753,14 +932,14 @@ namespace UnityModManagerNet
 
                             GUILayout.BeginHorizontal();
                             GUILayout.Label("Hotkey (default Ctrl+F10)", GUILayout.ExpandWidth(false));
-                            DrawKeybinding(ref Params.Hotkey, null, GUILayout.ExpandWidth(false));
+                            DrawKeybindingSmart(Params.Hotkey, "UMM Hotkey", null, GUILayout.ExpandWidth(false));
                             GUILayout.EndHorizontal();
 
                             GUILayout.Space(5);
 
                             GUILayout.BeginHorizontal();
                             GUILayout.Label("Check updates", GUILayout.ExpandWidth(false));
-                            ToggleGroup(Params.CheckUpdates, mCheckUpdateStrings, i => { Params.CheckUpdates = i; }, null, GUILayout.ExpandWidth(false));
+                            ToggleGroup(Params.CheckUpdates, mCheckUpdateStrings, i => { Params.CheckUpdates = i; }, null, GUILayout.ExpandWidth(false), GUILayout.ExpandHeight(true));
                             GUILayout.EndHorizontal();
 
                             GUILayout.Space(5);
@@ -786,8 +965,8 @@ namespace UnityModManagerNet
                             GUILayout.EndHorizontal();
                             if (GUILayout.Button("Apply", button, GUILayout.ExpandWidth(false)))
                             {
-                                mWindowSize.x = Mathf.Floor(mExpectedWindowSize.x) % 2 > 0 ? Mathf.Ceil(mExpectedWindowSize.x) : Mathf.Floor(mExpectedWindowSize.x);
-                                mWindowSize.y = Mathf.Floor(mExpectedWindowSize.y) % 2 > 0 ? Mathf.Ceil(mExpectedWindowSize.y) : Mathf.Floor(mExpectedWindowSize.y);
+                                mWindowSize.x = (int)mExpectedWindowSize.x;
+                                mWindowSize.y = (int)mExpectedWindowSize.y;
                                 CalculateWindowPos();
                                 Params.WindowWidth = mWindowSize.x;
                                 Params.WindowHeight = mWindowSize.y;
@@ -798,22 +977,39 @@ namespace UnityModManagerNet
 
                             GUILayout.BeginVertical("box");
                             GUILayout.Label("UI", bold, GUILayout.ExpandWidth(false));
+                            GUILayout.Label("Font", GUILayout.ExpandWidth(false));
+                            PopupToggleGroup(ref mSelectedFont, mOSfonts, null, GUI.skin.button, GUILayout.Width(200));
                             GUILayout.BeginHorizontal();
-                            GUILayout.Label("Scale", GUILayout.ExpandWidth(false), GUILayout.ExpandWidth(false));
-                            mExpectedUIScale = GUILayout.HorizontalSlider(mExpectedUIScale, 0.5f, 2f, GUILayout.Width(200));
+                            GUILayout.Label("Scale", GUILayout.ExpandWidth(false));
+                            mExpectedUIScale = GUILayout.HorizontalSlider(mExpectedUIScale, 0.5f, 5f, GUILayout.Width(200));
                             GUILayout.Label(" " + mExpectedUIScale.ToString("f2"), GUILayout.ExpandWidth(false));
                             GUILayout.EndHorizontal();
                             if (GUILayout.Button("Apply", button, GUILayout.ExpandWidth(false)))
                             {
-                                if (mUIScale != mExpectedUIScale)
+                                if (mUIScale != mExpectedUIScale || mOSfonts[mSelectedFont] != Params.UIFont)
                                 {
                                     mUIScaleChanged = true;
                                     mUIScale = mExpectedUIScale;
                                     Params.UIScale = mUIScale;
+                                    Params.UIFont = mOSfonts[mSelectedFont];
                                 }
                             }
                             GUILayout.EndVertical();
 
+                            GUILayout.Space(5);
+
+                            GUILayout.BeginVertical("box");
+                            GUILayout.Label("Mods Hotkeys", bold, GUILayout.ExpandWidth(false));
+                            var mods = modEntries;
+                            for (int i = 0, c = mods.Count; i < c; i++)
+                            {
+                                GUILayout.BeginHorizontal();
+                                GUILayout.Label($"{mods[i].Info.DisplayName}", GUILayout.Width(200));
+                                DrawKeybindingSmart(mods[i].Hotkey, "Hotkey", null, GUILayout.ExpandWidth(false));
+                                GUILayout.EndHorizontal();
+                                GUILayout.Space(5);
+                            }
+                            GUILayout.EndVertical();
                             GUILayout.EndVertical();
                             GUILayout.EndScrollView();
 
@@ -822,13 +1018,15 @@ namespace UnityModManagerNet
                 }
             }
 
-            private static string[] mCheckUpdateStrings = { "Never", "Automatic" };
+            private static string[] mCheckUpdateStrings = { "Disabled", "Once a day", "Everytime" };
             
             private static string[] mShowOnStartStrings = { "No", "Yes" };
 
+            [Obsolete]
             private static string[] mHotkeyNames = { "CTRL+F10", "ScrollLock", "Num *", "~" };
 
-            internal bool GameCursorLocked { get; set; }
+            internal bool GameCursorVisible { get; set; }
+            internal CursorLockMode GameCursorLockMode { get; set; }
 
             public void FirstLaunch()
             {
@@ -870,20 +1068,16 @@ namespace UnityModManagerNet
                     //    SaveSettingsAndParams();
                     if (open)
                     {
-                        GameCursorLocked = Cursor.lockState == CursorLockMode.Locked || !Cursor.visible;
-                        if (GameCursorLocked)
-                        {
-                            Cursor.visible = true;
-                            Cursor.lockState = CursorLockMode.None;
-                        }
+                        GameCursorLockMode = Cursor.lockState;
+                        GameCursorVisible = Cursor.visible;
+                        
+                        Cursor.visible = true;
+                        Cursor.lockState = CursorLockMode.None;
                     }
                     else
                     {
-                        if (GameCursorLocked)
-                        {
-                            Cursor.visible = false;
-                            Cursor.lockState = CursorLockMode.Locked;
-                        }
+                        Cursor.visible = GameCursorVisible;
+                        Cursor.lockState = GameCursorLockMode;
                     }
                     GameScripts.OnToggleWindow(open);
                 }
@@ -936,6 +1130,26 @@ namespace UnityModManagerNet
             {
                 return ++mLastWindowId;
             }
+
+            /// <summary>
+            /// Renders question mark with a tooltip [0.25.0]
+            /// </summary>
+            public static void RenderTooltip(string str, GUIStyle style = null, params GUILayoutOption[] options)
+            {
+                BeginTooltip(str);
+                EndTooltip(str, style, options);
+            }
+
+            /// <summary>
+            /// Call after any GUILayout [0.28.2]
+            /// </summary>
+            public static void Tooltip(string str)
+            {
+                if (Event.current.type == EventType.Repaint && GUILayoutUtility.GetLastRect().Contains(Event.current.mousePosition))
+                {
+                    ShowTooltip(str);
+                }
+            }
         }
 
         //        [HarmonyPatch(typeof(Screen), "lockCursor", MethodType.Setter)]
@@ -945,7 +1159,16 @@ namespace UnityModManagerNet
             {
                 if (UI.Instance != null && UI.Instance.Opened)
                 {
-                    UI.Instance.GameCursorLocked = value;
+                    if (value)
+                    {
+                        UI.Instance.GameCursorVisible = false;
+                        UI.Instance.GameCursorLockMode = CursorLockMode.Locked;
+                    }
+                    else
+                    {
+                        UI.Instance.GameCursorLockMode = CursorLockMode.None;
+                        UI.Instance.GameCursorVisible = true;
+                    }
                     Cursor.visible = true;
                     Cursor.lockState = CursorLockMode.None;
                     return false;

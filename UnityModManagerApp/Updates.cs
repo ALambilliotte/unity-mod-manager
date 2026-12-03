@@ -6,22 +6,39 @@ using System.Windows.Forms;
 using Newtonsoft.Json;
 using System.Net;
 using System.Net.NetworkInformation;
+using UnityModManagerNet.ConsoleInstaller;
+using System.Security.Policy;
+using System.Net.Cache;
 
 namespace UnityModManagerNet.Installer
 {
     public partial class UnityModManagerForm : Form
     {
+        public class NexusModInfo
+        {
+            public string name;
+            public int mod_id;
+            public string domain_name;
+            public string version;
+        }
+
         readonly Dictionary<GameInfo, HashSet<UnityModManager.Repository.Release>> repositories = new Dictionary<GameInfo, HashSet<UnityModManager.Repository.Release>>();
+        readonly Dictionary<ModInfo, Version> nexusUpdates = new Dictionary<ModInfo, Version>();
 
         private void CheckModUpdates()
         {
             if (selectedGame == null)
                 return;
 
+            Log.Print("Checking mod updates");
+            tabPage2.Enabled = false;
+
             if (!HasNetworkConnection())
             {
                 return;
             }
+
+            selectedGameParams.LastUpdateCheck = DateTime.Now;
 
             if (!repositories.ContainsKey(selectedGame))
                 repositories.Add(selectedGame, new HashSet<UnityModManager.Repository.Release>());
@@ -32,6 +49,11 @@ namespace UnityModManagerNet.Installer
                 if (!string.IsNullOrEmpty(mod.Repository))
                 {
                     urls.Add(mod.Repository);
+                }
+
+                if (!string.IsNullOrEmpty(param.APIkey) && !string.IsNullOrEmpty(mod.HomePage))
+                {
+                    CheckNexus(mod);
                 }
             }
 
@@ -51,17 +73,20 @@ namespace UnityModManagerNet.Installer
                     catch (Exception e)
                     {
                         Log.Print(e.Message);
-                        Log.Print($"Error checking updates on '{url}'.");
+                        Log.Print($"Error checking mod updates on '{url}' for [{string.Join(",", mods.Where(x => x.Repository == url).Select(x => x.DisplayName).ToArray())}].");
                     }
                 }
             }
+
+            RefreshModList();
+            tabPage2.Enabled = true;
         }
 
         private void ModUpdates_DownloadStringCompleted(object sender, DownloadStringCompletedEventArgs e, GameInfo game, string url)
         {
             if (e.Error != null)
             {
-                Log.Print(e.Error.Message);
+                Log.Print($"{e.Error.Message} {url}");
                 return;
             }
 
@@ -86,7 +111,38 @@ namespace UnityModManagerNet.Installer
                 catch (Exception ex)
                 {
                     Log.Print(ex.Message);
-                    Log.Print($"Error checking updates on '{url}'.");
+                    Log.Print($"Error checking mod updates on '{url}' for [{string.Join(",", mods.Where(x => x.Repository == url).Select(x => x.DisplayName).ToArray())}].");
+                }
+            }
+        }
+
+        private void CheckNexus(ModInfo modInfo)
+        {
+            if (modInfo && Utils.ParseNexusUrl(modInfo.HomePage, out string nexusGame, out string nexusModId))
+            {
+                try
+                {
+                    var request = WebRequest.Create($"https://api.nexusmods.com/v1/games/{nexusGame}/mods/{nexusModId}.json");
+                    request.ContentType = "application/json";
+                    request.Headers.Add("apikey", param.APIkey);
+                    request.Headers.Add("Application-Version", version.ToString());
+                    request.Headers.Add("Application-Name", "UnityModManager");
+                    var response = request.GetResponse();
+                    var reader = new StreamReader(response.GetResponseStream());
+                    string result = reader.ReadToEnd();
+
+                    NexusModInfo nexusModInfo = JsonConvert.DeserializeObject<NexusModInfo>(result);
+                    if (nexusModInfo != null)
+                    {
+                        nexusUpdates[modInfo] = Utils.ParseVersion(nexusModInfo.version);
+                    }
+
+                    reader.Close();
+                    response.Close();
+                }
+                catch (Exception ex)
+                {
+                    Log.Print(ex.Message);
                 }
             }
         }
@@ -166,7 +222,7 @@ namespace UnityModManagerNet.Installer
             {
                 using (var ping = new Ping())
                 {
-                    return ping.Send("www.google.com.mx", 3000).Status == IPStatus.Success;
+                    return ping.Send("8.8.8.8", 3000).Status == IPStatus.Success;
                 }
             }
             catch (Exception e)

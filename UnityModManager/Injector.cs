@@ -8,51 +8,13 @@ using HarmonyLib;
 
 namespace UnityModManagerNet
 {
-    //[ComVisible(true)]
-    //public class RngWrapper : RandomNumberGenerator
-    //{
-    //    readonly RNGCryptoServiceProvider _wrapped;
-
-    //    static RngWrapper()
-    //    {
-    //        Injector.Run();
-    //    }
-
-    //    public RngWrapper()
-    //    {
-    //        this._wrapped = new RNGCryptoServiceProvider();
-    //    }
-
-    //    public RngWrapper(string str)
-    //    {
-    //        this._wrapped = new RNGCryptoServiceProvider(str);
-    //    }
-
-    //    public RngWrapper(byte[] rgb)
-    //    {
-    //        this._wrapped = new RNGCryptoServiceProvider(rgb);
-    //    }
-
-    //    public RngWrapper(CspParameters cspParams)
-    //    {
-    //        this._wrapped = new RNGCryptoServiceProvider(cspParams);
-    //    }
-
-    //    public override void GetBytes(byte[] data)
-    //    {
-    //        this._wrapped.GetBytes(data);
-    //    }
-
-    //    public override void GetNonZeroBytes(byte[] data)
-    //    {
-    //        this._wrapped.GetNonZeroBytes(data);
-    //    }
-    //}
-
     public class Injector
     {
         public static void Run(bool doorstop = false)
         {
+            if (UnityModManager.initialized)
+                return;
+
             try
             {
                 _Run(doorstop);
@@ -63,6 +25,8 @@ namespace UnityModManagerNet
                 UnityModManager.OpenUnityFileLog();
             }
         }
+
+        private static bool startUiWithManager;
 
         private static void _Run(bool doorstop)
         {
@@ -79,11 +43,36 @@ namespace UnityModManagerNet
 
             Fixes.Apply();
 
+            if (!string.IsNullOrEmpty(UnityModManager.Config.UIStartingPoint) && UnityModManager.Config.UIStartingPoint != UnityModManager.Config.StartingPoint)
+            {
+                if (TryGetEntryPoint(UnityModManager.Config.UIStartingPoint, out var @class, out var method, out var place))
+                {
+                    var usePrefix = (place == "before");
+                    var harmony = new HarmonyLib.Harmony(nameof(UnityModManager));
+                    var prefix = typeof(Injector).GetMethod(nameof(Prefix_Show), BindingFlags.Static | BindingFlags.NonPublic);
+                    var postfix = typeof(Injector).GetMethod(nameof(Postfix_Show), BindingFlags.Static | BindingFlags.NonPublic);
+                    harmony.Patch(method, usePrefix ? new HarmonyMethod(prefix) : null, !usePrefix ? new HarmonyMethod(postfix) : null);
+                }
+                else
+                {
+                    UnityModManager.OpenUnityFileLog();
+                    return;
+                }
+            }
+            else
+            {
+                startUiWithManager = true;
+            }
+
             if (!string.IsNullOrEmpty(UnityModManager.Config.StartingPoint))
             {
                 if (!doorstop && UnityModManager.Config.StartingPoint == UnityModManager.Config.EntryPoint)
                 {
                     UnityModManager.Start();
+                    if (startUiWithManager)
+                    {
+                        RunUI();
+                    }
                 }
                 else
                 {
@@ -106,43 +95,99 @@ namespace UnityModManagerNet
             }
             else
             {
+                if (startUiWithManager)
+                {
+                    UnityModManager.Logger.Error($"Can't start UI. UIStartingPoint is not defined.");
+                    UnityModManager.OpenUnityFileLog();
+                    return;
+                }
                 UnityModManager.Start();
             }
 
-            if (!string.IsNullOrEmpty(UnityModManager.Config.UIStartingPoint))
+            if (!string.IsNullOrEmpty(UnityModManager.Config.TextureReplacingPoint))
             {
-                if (TryGetEntryPoint(UnityModManager.Config.UIStartingPoint, out var @class, out var method, out var place))
+                if (TryGetEntryPoint(UnityModManager.Config.TextureReplacingPoint, out var @class, out var method, out var place))
                 {
                     var usePrefix = (place == "before");
                     var harmony = new HarmonyLib.Harmony(nameof(UnityModManager));
-                    var prefix = typeof(Injector).GetMethod(nameof(Prefix_Show), BindingFlags.Static | BindingFlags.NonPublic);
-                    var postfix = typeof(Injector).GetMethod(nameof(Postfix_Show), BindingFlags.Static | BindingFlags.NonPublic);
+                    var prefix = typeof(Injector).GetMethod(nameof(Prefix_TextureReplacing), BindingFlags.Static | BindingFlags.NonPublic);
+                    var postfix = typeof(Injector).GetMethod(nameof(Postfix_TextureReplacing), BindingFlags.Static | BindingFlags.NonPublic);
                     harmony.Patch(method, usePrefix ? new HarmonyMethod(prefix) : null, !usePrefix ? new HarmonyMethod(postfix) : null);
                 }
                 else
                 {
                     UnityModManager.OpenUnityFileLog();
-                    return;
                 }
             }
-            else if (UnityModManager.UI.Instance)
+
+            if (!string.IsNullOrEmpty(UnityModManager.Config.SessionStartPoint))
             {
-                UnityModManager.UI.Instance.FirstLaunch();
+                if (TryGetEntryPoint(UnityModManager.Config.SessionStartPoint, out var @class, out var method, out var place))
+                {
+                    var usePrefix = (place == "before");
+                    var harmony = new HarmonyLib.Harmony(nameof(UnityModManager));
+                    var prefix = typeof(Injector).GetMethod(nameof(Prefix_SessionStart), BindingFlags.Static | BindingFlags.NonPublic);
+                    var postfix = typeof(Injector).GetMethod(nameof(Postfix_SessionStart), BindingFlags.Static | BindingFlags.NonPublic);
+                    harmony.Patch(method, usePrefix ? new HarmonyMethod(prefix) : null, !usePrefix ? new HarmonyMethod(postfix) : null);
+                }
+                else
+                {
+                    UnityModManager.Config.SessionStartPoint = null;
+                    UnityModManager.OpenUnityFileLog();
+                }
             }
+
+            if (!string.IsNullOrEmpty(UnityModManager.Config.SessionStopPoint))
+            {
+                if (TryGetEntryPoint(UnityModManager.Config.SessionStopPoint, out var @class, out var method, out var place))
+                {
+                    var usePrefix = (place == "before");
+                    var harmony = new HarmonyLib.Harmony(nameof(UnityModManager));
+                    var prefix = typeof(Injector).GetMethod(nameof(Prefix_SessionStop), BindingFlags.Static | BindingFlags.NonPublic);
+                    var postfix = typeof(Injector).GetMethod(nameof(Postfix_SessionStop), BindingFlags.Static | BindingFlags.NonPublic);
+                    harmony.Patch(method, usePrefix ? new HarmonyMethod(prefix) : null, !usePrefix ? new HarmonyMethod(postfix) : null);
+                }
+                else
+                {
+                    UnityModManager.Config.SessionStopPoint = null;
+                    UnityModManager.OpenUnityFileLog();
+                }
+            }
+        }
+
+        static void RunUI()
+        {
+            if (!UnityModManager.UI.Load())
+            {
+                UnityModManager.Logger.Error($"Can't load UI.");
+            }
+            UnityModManager.UI.Instance.FirstLaunch();
         }
 
         static void Prefix_Start()
         {
             UnityModManager.Start();
+            if (startUiWithManager)
+            {
+                RunUI();
+            }
         }
 
         static void Postfix_Start()
         {
             UnityModManager.Start();
+            if (startUiWithManager)
+            {
+                RunUI();
+            }
         }
 
         static void Prefix_Show()
         {
+            if (!UnityModManager.UI.Load())
+            {
+                UnityModManager.Logger.Error($"Can't load UI.");
+            }
             if (!UnityModManager.UI.Instance)
             {
                 UnityModManager.Logger.Error("UnityModManager.UI does not exist.");
@@ -153,6 +198,10 @@ namespace UnityModManagerNet
 
         static void Postfix_Show()
         {
+            if (!UnityModManager.UI.Load())
+            {
+                UnityModManager.Logger.Error($"Can't load UI.");
+            }
             if (!UnityModManager.UI.Instance)
             {
                 UnityModManager.Logger.Error("UnityModManager.UI does not exist.");
@@ -161,12 +210,68 @@ namespace UnityModManagerNet
             UnityModManager.UI.Instance.FirstLaunch();
         }
 
+        static void Prefix_TextureReplacing()
+        {
+            //UnityModManager.ApplySkins();
+        }
+
+        static void Postfix_TextureReplacing()
+        {
+            //UnityModManager.ApplySkins();
+        }
+
+        static void Prefix_SessionStart()
+        {
+            foreach (var mod in UnityModManager.modEntries)
+            {
+                if (mod.Active && mod.OnSessionStart != null)
+                {
+                    try
+                    {
+                        mod.OnSessionStart.Invoke(mod);
+                    }
+                    catch (Exception e)
+                    {
+                        mod.Logger.LogException("OnSessionStart", e);
+                    }
+                }
+            }
+        }
+
+        static void Postfix_SessionStart()
+        {
+            Prefix_SessionStart();
+        }
+
+        static void Prefix_SessionStop()
+        {
+            foreach (var mod in UnityModManager.modEntries)
+            {
+                if (mod.Active && mod.OnSessionStop != null)
+                {
+                    try
+                    {
+                        mod.OnSessionStop.Invoke(mod);
+                    }
+                    catch (Exception e)
+                    {
+                        mod.Logger.LogException("OnSessionStop", e);
+                    }
+                }
+            }
+        }
+
+        static void Postfix_SessionStop()
+        {
+            Prefix_SessionStop();
+        }
+
         internal static bool TryGetEntryPoint(string str, out Type foundClass, out MethodInfo foundMethod, out string insertionPlace)
         {
             foundClass = null;
             foundMethod = null;
             insertionPlace = null;
-
+            
             if (TryParseEntryPoint(str, out string assemblyName, out _, out _, out _))
             {
                 foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
@@ -176,7 +281,16 @@ namespace UnityModManagerNet
                         return TryGetEntryPoint(assembly, str, out foundClass, out foundMethod, out insertionPlace);
                     }
                 }
-                UnityModManager.Logger.Error($"Assembly '{assemblyName}' not found.");
+                try
+                {
+                    var asm = Assembly.Load(assemblyName);
+                    return TryGetEntryPoint(asm, str, out foundClass, out foundMethod, out insertionPlace);
+                }
+                catch (Exception e)
+                {
+                    UnityModManager.Logger.Error($"File '{assemblyName}' cant't be loaded.");
+                    UnityModManager.Logger.LogException(e);
+                }
 
                 return false;
             }

@@ -59,7 +59,7 @@
             this.MaximizeBox = false;
             this.MinimizeBox = false;
             this.Name = "DownloaderForm";
-            this.Text = "Downloader";
+            this.Text = "Updates";
             this.ResumeLayout(false);
 
         }

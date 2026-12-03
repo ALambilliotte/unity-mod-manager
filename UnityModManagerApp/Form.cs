@@ -7,16 +7,29 @@ using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using UnityModManagerNet.ConsoleInstaller;
+using UnityModManagerNet.Installer.Tools;
+using System.Text;
+using System.Globalization;
 
 namespace UnityModManagerNet.Installer
 {
     [Serializable]
     public partial class UnityModManagerForm : Form
     {
+        const string NEXUS_ANTI_CACHE = ".";
         const string REG_PATH = @"HKEY_CURRENT_USER\Software\UnityModManager";
 
         private static readonly Version VER_0_13 = new Version(0, 13);
         private static readonly Version VER_0_22 = new Version(0, 22);
+
+        private static readonly Version HARMONY_VER_2 = new Version(2, 0);
+        internal static readonly Version HARMONY_VER_2_2 = new Version(2, 2);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetForegroundWindow(IntPtr hwnd);
 
         public UnityModManagerForm()
         {
@@ -26,25 +39,54 @@ namespace UnityModManagerNet.Installer
 
         private void UnityModManagerForm_Load(object sender, EventArgs e)
         {
+            try
+            {
+                if (CheckApplicationAlreadyRunning(out var process) && MessageBox.Show("Already running", "Notice", MessageBoxButtons.OK) == DialogResult.OK)
+                {
+                    if (!Utils.IsUnixPlatform())
+                        SetForegroundWindow(process.MainWindowHandle);
+                    Close();
+                    return;
+                }
+            }
+            catch (Exception _) { }
             Init();
             InitPageMods();
         }
 
+        static bool CheckApplicationAlreadyRunning(out Process result)
+        {
+            result = null;
+            var id = Process.GetCurrentProcess().Id;
+            var name = Process.GetCurrentProcess().ProcessName;
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                if (p.Id != id)
+                {
+                    result = p;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         [Flags]
-        enum LibIncParam { Normal = 0, Minimal_lt_0_22 = 1 }
+        enum LibIncParam { Normal = 0, Skip = 1, Minimal_lt_0_22 = 2, Harmony_2_2 = 4 }
 
         static readonly Dictionary<string, LibIncParam> libraryFiles = new Dictionary<string, LibIncParam>
         {
             { "0Harmony.dll", LibIncParam.Normal },
-            { "0Harmony12.dll", LibIncParam.Minimal_lt_0_22 },
-            { "0Harmony-1.2.dll", LibIncParam.Minimal_lt_0_22 },
+            { Path.Combine("Harmony", "2.2", "0Harmony.dll"), LibIncParam.Harmony_2_2 },
+            { Path.Combine("Harmony", "1.2", "0Harmony12.dll"), LibIncParam.Minimal_lt_0_22 },
+            { Path.Combine("Harmony", "1.2", "0Harmony-1.2.dll"), LibIncParam.Minimal_lt_0_22 },
             { "dnlib.dll", LibIncParam.Normal },
             { "System.Xml.dll", LibIncParam.Normal },
             { nameof(UnityModManager) + ".dll", LibIncParam.Normal },
             { nameof(UnityModManager) + ".xml", LibIncParam.Normal },
         };
 
-        static List<string> libraryPaths;
+        static List<string> libraryDestPaths;
+        static List<string> librarySourcePaths;
 
         public static UnityModManagerForm instance = null;
 
@@ -62,6 +104,7 @@ namespace UnityModManagerNet.Installer
         static string injectedEntryPoint = null;
 
         static string gameExePath = null;
+        static string unityPlayerPath = null;
 
         static string doorstopFilename = "winhttp.dll";
         static string doorstopConfigFilename = "doorstop_config.ini";
@@ -82,7 +125,6 @@ namespace UnityModManagerNet.Installer
         private void Init()
         {
             instance = this;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
             btnRemove.Click += btnRemove_Click;
             btnInstall.Click += btnInstall_Click;
             btnRestore.Click += btnRestore_Click;
@@ -90,10 +132,10 @@ namespace UnityModManagerNet.Installer
             btnOpenFolder.Click += btnOpenFolder_Click;
             btnDownloadUpdate.Click += btnDownloadUpdate_Click;
 
-            Log.Init();
+            Log.Init<Log>();
 
 #if NET35
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls;
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls| (SecurityProtocolType)768 | (SecurityProtocolType)3072;
 #else
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls12;
 #endif
@@ -140,6 +182,9 @@ namespace UnityModManagerNet.Installer
             config = Config.Load();
             param = Param.Load();
 
+            Height = param.WindowHeight;
+            textBoxApiKey.Text = param.APIkey;
+
             if (config != null && config.GameInfo != null && config.GameInfo.Length > 0)
             {
                 config.GameInfo = config.GameInfo.OrderBy(x => x.Name).ToArray();
@@ -161,6 +206,28 @@ namespace UnityModManagerNet.Installer
                 return;
             }
 
+            if (param.UpdateCheckingMode < UpdateCheckingMode.Manually || param.UpdateCheckingMode > UpdateCheckingMode.Everytime)
+            {
+                param.UpdateCheckingMode = UpdateCheckingMode.OnceDay;
+            }
+
+            for (var i = (UpdateCheckingMode)0; i < UpdateCheckingMode.Count; i++)
+            {
+                var btn = new RadioButton();
+                btn.Name = i.ToString();
+                btn.Text = i.ToString();
+                btn.Dock = DockStyle.Left;
+                btn.AutoSize = true;
+                btn.Click += updateCheckingMode_Click;
+                btn.Checked = btn.Name == param.UpdateCheckingMode.ToString();
+                updateCheckingModeGroup.Controls.Add(btn);
+            }
+
+            if (!Utils.IsWindowsPlatform())
+            {
+                resetFirewallGroup.Visible = false;
+            }
+
             CheckLastVersion();
         }
 
@@ -180,7 +247,7 @@ namespace UnityModManagerNet.Installer
             if (config == null)
                 return;
 
-            //Properties.Settings.Default.Save();
+            param.WindowHeight = Height;
             param.Sync(config.GameInfo);
             param.Save();
         }
@@ -192,6 +259,8 @@ namespace UnityModManagerNet.Installer
             btnRestore.Enabled = false;
             tabControl.TabPages[1].Enabled = false;
             installedVersion.Text = "-";
+            btnRemFirewallGame.Enabled = false;
+            btnRemFirewallGame.Text = "For the game";
 
             foreach (var ctrl in installTypeGroup.Controls)
             {
@@ -215,10 +284,15 @@ namespace UnityModManagerNet.Installer
                 nameof(GameInfo.GameExe),
                 nameof(GameInfo.StartingPoint),
                 nameof(GameInfo.UIStartingPoint),
+                nameof(GameInfo.TextureReplacingPoint),
+                nameof(GameInfo.SessionStartPoint),
+                nameof(GameInfo.SessionStopPoint),
                 nameof(GameInfo.OldPatchTarget),
                 nameof(GameInfo.GameVersionPoint),
                 nameof(GameInfo.Comment),
                 nameof(GameInfo.MinimalManagerVersion),
+                nameof(GameInfo.ExtraFilesUrl),
+                nameof(GameInfo.HarmonyVersion)
             };
 
             var prefix = (!string.IsNullOrEmpty(gameInfo.Name) ? $"[{gameInfo.Name}]" : "[?]");
@@ -259,6 +333,25 @@ namespace UnityModManagerNet.Installer
                     return false;
                 }
 
+            if (!string.IsNullOrEmpty(gameInfo.TextureReplacingPoint))
+                if (!Utils.TryParseEntryPoint(gameInfo.TextureReplacingPoint, out _))
+                {
+                    return false;
+                }
+
+
+            if (!string.IsNullOrEmpty(gameInfo.SessionStartPoint))
+                if (!Utils.TryParseEntryPoint(gameInfo.SessionStartPoint, out _))
+                {
+                    return false;
+                }
+
+            if (!string.IsNullOrEmpty(gameInfo.SessionStopPoint))
+                if (!Utils.TryParseEntryPoint(gameInfo.SessionStopPoint, out _))
+                {
+                    return false;
+                }
+
             if (!string.IsNullOrEmpty(gameInfo.OldPatchTarget))
                 if (!Utils.TryParseEntryPoint(gameInfo.OldPatchTarget, out _))
                 {
@@ -279,10 +372,16 @@ namespace UnityModManagerNet.Installer
             btnInstall.Text = "Install";
             btnRestore.Enabled = false;
 
+            if (!string.IsNullOrEmpty(selectedGame.GameExe))
+            {
+                btnRemFirewallGame.Text = "For the " + selectedGame.Name;
+                btnRemFirewallGame.Enabled = true;
+            }
+
             gamePath = "";
             if (string.IsNullOrEmpty(selectedGameParams.Path) || !Directory.Exists(selectedGameParams.Path))
             {
-                var result = FindGameFolder(selectedGame.Folder);
+                var result = Utils.FindGameFolder(selectedGame.Folder);
                 if (string.IsNullOrEmpty(result))
                 {
                     InactiveForm();
@@ -313,10 +412,18 @@ namespace UnityModManagerNet.Installer
             Utils.TryParseEntryPoint(selectedGame.EntryPoint, out var assemblyName);
 
             gamePath = selectedGameParams.Path;
+            if (File.Exists(Path.Combine(gamePath, "UnityPlayer.dll")))
+                unityPlayerPath = Path.Combine(gamePath, "UnityPlayer.dll");
             btnOpenFolder.ForeColor = System.Drawing.Color.Black;
             btnOpenFolder.Text = new DirectoryInfo(gamePath).Name;
             folderBrowserDialog.SelectedPath = gamePath;
-            managedPath = FindManagedFolder(gamePath);
+            if (File.Exists(Path.Combine(gamePath, "GameAssembly.dll")))
+            {
+                InactiveForm();
+                Log.Print("This game version (IL2CPP) is not supported.");
+                return;
+            }
+            managedPath = Utils.FindManagedFolder(gamePath);
             if (managedPath == null)
             {
                 InactiveForm();
@@ -352,30 +459,46 @@ namespace UnityModManagerNet.Installer
             doorstopPath = Path.Combine(gamePath, doorstopFilename);
             doorstopConfigPath = Path.Combine(gamePath, doorstopConfigFilename);
 
-            var gameSupportVersion = Utils.ParseVersion(selectedGame.MinimalManagerVersion);
-            libraryPaths = new List<string>();
+            if (File.Exists(Path.Combine(managedPath, "System.Xml.dll")))
+            {
+                libraryFiles["System.Xml.dll"] = LibIncParam.Skip;
+            }
+
+            var gameSupportVersion = !string.IsNullOrEmpty(selectedGame.MinimalManagerVersion) ? Utils.ParseVersion(selectedGame.MinimalManagerVersion) : VER_0_22;
+            libraryDestPaths = new List<string>();
+            librarySourcePaths = new List<string>();
             foreach (var item in libraryFiles)
             {
-                if ((item.Value & LibIncParam.Minimal_lt_0_22) > 0 && gameSupportVersion >= VER_0_22)
+                if ((item.Value & LibIncParam.Minimal_lt_0_22) > 0 && gameSupportVersion >= VER_0_22 || (item.Value & LibIncParam.Skip) > 0)
                 {
                     continue;
                 }
-                libraryPaths.Add(Path.Combine(managerPath, item.Key));
+                if (item.Value.HasFlag(LibIncParam.Harmony_2_2) && (string.IsNullOrEmpty(selectedGame.HarmonyVersion) || new Version(selectedGame.HarmonyVersion) != HARMONY_VER_2_2))
+                {
+                    continue;
+                }
+
+                libraryDestPaths.Add(Path.Combine(managerPath, Path.GetFileName(item.Key)));
+                librarySourcePaths.Add(Path.Combine(Application.StartupPath, item.Key));
             }
 
-            var parent = new DirectoryInfo(Application.StartupPath).Parent;
-            for(int i = 0; i < 3; i++)
+            var dir = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory);
+            if (dir.Name == "UnityModManager")
             {
-                if (parent == null)
-                    break;
-
-                if (parent.FullName == gamePath)
+                var parent = dir.Parent;
+                for (int i = 0; i < 3; i++)
                 {
-                    InactiveForm();
-                    Log.Print("UMM Installer should not be located in the game folder.");
-                    return;
+                    if (parent == null)
+                        break;
+
+                    if (parent.FullName == gamePath)
+                    {
+                        InactiveForm();
+                        Log.Print("UMM Installer should not be located in the game folder.");
+                        return;
+                    }
+                    parent = parent.Parent;
                 }
-                parent = parent.Parent;
             }
 
             //machineConfigPath = string.Empty;
@@ -412,7 +535,7 @@ namespace UnityModManagerNet.Installer
             if (File.Exists(GameInfo.filepathInGame))
             {
                 var gameConfig = GameInfo.ImportFromGame();
-                if(gameConfig == null || !Utils.TryParseEntryPoint(gameConfig.EntryPoint, out assemblyName))
+                if (gameConfig == null || !Utils.TryParseEntryPoint(gameConfig.EntryPoint, out assemblyName))
                 {
                     InactiveForm();
                     return;
@@ -498,7 +621,7 @@ namespace UnityModManagerNet.Installer
                 disabledMethods.Add(InstallType.Assembly);
                 selectedGameParams.InstallType = InstallType.DoorstopProxy;
             }
-            
+
             if (hasInjectedAssembly)
             {
                 disabledMethods.Add(InstallType.DoorstopProxy);
@@ -537,7 +660,7 @@ namespace UnityModManagerNet.Installer
 
             if (selectedGameParams.InstallType == InstallType.Assembly)
             {
-                btnRestore.Enabled = IsDirty(injectedAssemblyDef) && File.Exists($"{injectedEntryAssemblyPath}.original_");
+                btnRestore.Enabled = Utils.IsDirty(injectedAssemblyDef) && File.Exists($"{injectedEntryAssemblyPath}.original_");
             }
 
             tabControl.TabPages[1].Enabled = true;
@@ -561,7 +684,7 @@ namespace UnityModManagerNet.Installer
                 {
                     version2 = managerDef.Assembly.Version;
                 }
-                
+
                 installedVersion.Text = version2.ToString();
                 if (version > version2 && v0_12_Installed == null)
                 {
@@ -574,90 +697,6 @@ namespace UnityModManagerNet.Installer
                 btnInstall.Enabled = true;
                 btnRemove.Enabled = false;
             }
-        }
-
-        //private void btnRunGame_SizeChanged(object sender, EventArgs e)
-        //{
-        //    var btn = sender as Button;
-        //    btn.Location = new System.Drawing.Point((int)(btn.Parent.Size.Width / 2f - btn.Size.Width / 2f), btn.Location.Y);
-        //}
-
-        //private void btnRunGame_Click(object sender, EventArgs e)
-        //{
-            //Process.Start(gameExePath);
-        //}
-
-        private string FindGameFolder(string str)
-        {
-            string[] disks = new string[] { @"C:\", @"D:\", @"E:\", @"F:\" };
-            string[] roots = new string[] { "Games", "Program files", "Program files (x86)", "" };
-            string[] folders = new string[] { @"Steam\SteamApps\common", @"GoG Galaxy\Games", "" };
-            if (Environment.OSVersion.Platform == PlatformID.Unix)
-            {
-                disks = new string[] { Environment.GetEnvironmentVariable("HOME") };
-                roots = new string[] { "Library/Application Support", ".steam" };
-                folders = new string[] { "Steam/SteamApps/common", "steam/steamapps/common", "Steam/steamapps/common" };
-            }
-            foreach (var disk in disks)
-            {
-                foreach (var root in roots)
-                {
-                    foreach (var folder in folders)
-                    {
-                        var path = Path.Combine(disk, root);
-                        path = Path.Combine(path, folder);
-                        path = Path.Combine(path, str);
-                        if (Directory.Exists(path))
-                        {
-                            if (Utils.IsMacPlatform())
-                            {
-                                foreach (var dir in Directory.GetDirectories(path))
-                                {
-                                    if (dir.EndsWith(".app"))
-                                    {
-                                        path = Path.Combine(path, dir);
-                                        break;
-                                    }
-                                }
-                            }
-                            return path;
-                        }
-                    }
-                }
-            }
-            return null;
-        }
-
-        private string FindManagedFolder(string path)
-        {
-            if (Utils.IsMacPlatform())
-            {
-                var dir = $"{path}/Contents/Resources/Data/Managed";
-                if (Directory.Exists(dir))
-                {
-                    return dir;
-                }
-            }
-
-            foreach (var di in new DirectoryInfo(path).GetDirectories())
-            {
-                if ((di.Attributes & System.IO.FileAttributes.ReparsePoint) != 0)
-                    continue;
-
-                var dir = di.FullName;
-                if (dir.EndsWith("Managed"))
-                {
-                    if (File.Exists(Path.Combine(dir, "Assembly-CSharp.dll")) || File.Exists(Path.Combine(dir, "UnityEngine.dll")))
-                    {
-                        return dir;
-                    }
-                }
-                var result = FindManagedFolder(dir);
-                if (!string.IsNullOrEmpty(result))
-                    return result;
-            }
-
-            return null;
         }
 
         private void btnRemove_Click(object sender, EventArgs e)
@@ -685,6 +724,10 @@ namespace UnityModManagerNet.Installer
         private void btnInstall_Click(object sender, EventArgs e)
         {
             if (!TestWritePermissions())
+            {
+                return;
+            }
+            if (!TestCompatibility())
             {
                 return;
             }
@@ -719,7 +762,7 @@ namespace UnityModManagerNet.Installer
             //}
             //else
             //{
-                
+
             //}
 
             if (selectedGameParams.InstallType == InstallType.Assembly)
@@ -746,14 +789,21 @@ namespace UnityModManagerNet.Installer
                     Process.Start("Downloader.exe");
                 }
             }
-            catch(Exception ex)
+            catch (Exception ex)
             {
                 Log.Print(ex.ToString());
             }
         }
 
+        private bool showChoosePathNotice = true;
+
         private void btnOpenFolder_Click(object sender, EventArgs e)
         {
+            if (showChoosePathNotice)
+            {
+                MessageBox.Show("Choose path to the game, for example /Steam/steamapps/common/YourGame", "Game path", MessageBoxButtons.OK);
+                showChoosePathNotice = false;
+            }
             var result = folderBrowserDialog.ShowDialog();
             if (result == DialogResult.OK)
             {
@@ -764,21 +814,44 @@ namespace UnityModManagerNet.Installer
 
         private void gameList_Changed(object sender, EventArgs e)
         {
+            notesTextBox.Text = "";
             additionallyGroupBox.Visible = false;
+            extraFilesTextBox.Text = "";
+            extraFilesGroupBox.Visible = false;
 
-            var selected = (GameInfo)((ComboBox)sender).SelectedItem;
-            if (selected != null)
+            if (((ComboBox)sender).SelectedItem is GameInfo selected)
             {
                 Log.Print($"Game changed to '{selected.Name}'.");
                 param.LastSelectedGame = selected.Name;
                 selectedGameParams = param.GetGameParam(selected);
-                if (!string.IsNullOrEmpty(selectedGameParams.Path))
+
+                // Find path in Registry Windows.
+                if (string.IsNullOrEmpty(selectedGameParams.Path))
+                {
+                    if (Utils.IsWindowsPlatform())
+                    {
+                        selectedGameParams.Path = SteamHelper.GetGameDirectory(selected.Folder);
+                        if (!string.IsNullOrEmpty(selectedGameParams.Path))
+                        {
+                            Log.Print($"Game path found in Registry: '{selectedGameParams.Path}'.");
+                        }
+                    }
+                }
+                else
+                {
                     Log.Print($"Game path '{selectedGameParams.Path}'.");
+                }
 
                 if (!string.IsNullOrEmpty(selected.Comment))
                 {
                     notesTextBox.Text = selected.Comment;
                     additionallyGroupBox.Visible = true;
+                }
+
+                if (!string.IsNullOrEmpty(selected.ExtraFilesUrl))
+                {
+                    extraFilesTextBox.Text = $"Click on the Manual and unzip archive to game folder. Or click on the Auto for automatic installation. This must be done before installing mod loader to game.";
+                    extraFilesGroupBox.Visible = true;
                 }
             }
 
@@ -808,7 +881,7 @@ namespace UnityModManagerNet.Installer
 
                         Utils.MakeBackup(doorstopPath);
                         Utils.MakeBackup(doorstopConfigPath);
-                        Utils.MakeBackup(libraryPaths);
+                        Utils.MakeBackup(libraryDestPaths);
 
                         if (!InstallDoorstop(Actions.Remove, false))
                         {
@@ -817,12 +890,15 @@ namespace UnityModManagerNet.Installer
                         }
 
                         Log.Print($"Copying files to game...");
-                        var arch = Utils.UnmanagedDllIs64Bit(gameExePath);
+                        var arch = Utils.WindowsFileIs64Bit(gameExePath);
+                        if (arch == null && !string.IsNullOrEmpty(unityPlayerPath))
+                            arch = Utils.WindowsFileIs64Bit(unityPlayerPath);
                         var filename = arch == true ? "winhttp_x64.dll" : "winhttp_x86.dll";
                         Log.Print($"  '{filename}'");
-                        File.Copy(filename, doorstopPath, true);
+                        File.Copy(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, filename), doorstopPath, true);
                         Log.Print($"  '{doorstopConfigFilename}'");
-                        File.WriteAllText(doorstopConfigPath, "[UnityDoorstop]" + Environment.NewLine + "enabled = true" + Environment.NewLine + "targetAssembly = " + managerAssemblyPath);
+                        var relativeManagerAssemblyPath = managerAssemblyPath.Substring(gamePath.Length).Trim(Path.DirectorySeparatorChar);
+                        File.WriteAllText(doorstopConfigPath, "[General]" + Environment.NewLine + "enabled = true" + Environment.NewLine + "target_assembly = " + relativeManagerAssemblyPath);
 
                         DoactionLibraries(Actions.Install);
                         DoactionGameConfig(Actions.Install);
@@ -835,7 +911,7 @@ namespace UnityModManagerNet.Installer
                         Log.Print(e.ToString());
                         Utils.RestoreBackup(doorstopPath);
                         Utils.RestoreBackup(doorstopConfigPath);
-                        Utils.RestoreBackup(libraryPaths);
+                        Utils.RestoreBackup(libraryDestPaths);
                         Utils.RestoreBackup(gameConfigPath);
                         Log.Print("Installation failed.");
                     }
@@ -852,10 +928,10 @@ namespace UnityModManagerNet.Installer
                         Utils.MakeBackup(gameConfigPath);
                         if (write)
                         {
-                            
+
                             Utils.MakeBackup(doorstopPath);
                             Utils.MakeBackup(doorstopConfigPath);
-                            Utils.MakeBackup(libraryPaths);
+                            Utils.MakeBackup(libraryDestPaths);
                         }
 
                         Log.Print($"Deleting files from game...");
@@ -880,7 +956,7 @@ namespace UnityModManagerNet.Installer
                         {
                             Utils.RestoreBackup(doorstopPath);
                             Utils.RestoreBackup(doorstopConfigPath);
-                            Utils.RestoreBackup(libraryPaths);
+                            Utils.RestoreBackup(libraryDestPaths);
                             Utils.RestoreBackup(gameConfigPath);
                             Log.Print("Removal failed.");
                         }
@@ -896,7 +972,7 @@ namespace UnityModManagerNet.Installer
                 {
                     Utils.DeleteBackup(doorstopPath);
                     Utils.DeleteBackup(doorstopConfigPath);
-                    Utils.DeleteBackup(libraryPaths);
+                    Utils.DeleteBackup(libraryDestPaths);
                     Utils.DeleteBackup(gameConfigPath);
                 }
                 catch (Exception)
@@ -1076,12 +1152,12 @@ namespace UnityModManagerNet.Installer
                                 Directory.CreateDirectory(managerPath);
 
                             Utils.MakeBackup(assemblyPath);
-                            Utils.MakeBackup(libraryPaths);
+                            Utils.MakeBackup(libraryDestPaths);
 
-                            if (!IsDirty(assemblyDef))
+                            if (!Utils.IsDirty(assemblyDef))
                             {
                                 File.Copy(assemblyPath, originalAssemblyPath, true);
-                                MakeDirty(assemblyDef);
+                                Utils.MakeDirty(assemblyDef);
                             }
 
                             if (!InjectAssembly(Actions.Remove, injectedAssemblyDef, assemblyDef != injectedAssemblyDef))
@@ -1124,7 +1200,7 @@ namespace UnityModManagerNet.Installer
                         {
                             Log.Print(e.ToString());
                             Utils.RestoreBackup(assemblyPath);
-                            Utils.RestoreBackup(libraryPaths);
+                            Utils.RestoreBackup(libraryDestPaths);
                             Utils.RestoreBackup(gameConfigPath);
                             Log.Print("Installation failed.");
                         }
@@ -1150,7 +1226,7 @@ namespace UnityModManagerNet.Installer
                                 if (write)
                                 {
                                     Utils.MakeBackup(assemblyPath);
-                                    Utils.MakeBackup(libraryPaths);
+                                    Utils.MakeBackup(libraryDestPaths);
                                 }
 
                                 Log.Print("Removing patch...");
@@ -1188,9 +1264,9 @@ namespace UnityModManagerNet.Installer
                                 else if (v0_12_Installed != null)
                                     assemblyDef.Types.Remove(v0_12_Installed);
 
-                                if (!IsDirty(assemblyDef))
+                                if (!Utils.IsDirty(assemblyDef))
                                 {
-                                    MakeDirty(assemblyDef);
+                                    Utils.MakeDirty(assemblyDef);
                                 }
 
                                 if (write)
@@ -1210,7 +1286,7 @@ namespace UnityModManagerNet.Installer
                             if (write)
                             {
                                 Utils.RestoreBackup(assemblyPath);
-                                Utils.RestoreBackup(libraryPaths);
+                                Utils.RestoreBackup(libraryDestPaths);
                                 Utils.RestoreBackup(gameConfigPath);
                                 Log.Print("Removal failed.");
                             }
@@ -1226,7 +1302,7 @@ namespace UnityModManagerNet.Installer
                 try
                 {
                     Utils.DeleteBackup(assemblyPath);
-                    Utils.DeleteBackup(libraryPaths);
+                    Utils.DeleteBackup(libraryDestPaths);
                     Utils.DeleteBackup(gameConfigPath);
                 }
                 catch (Exception)
@@ -1247,30 +1323,41 @@ namespace UnityModManagerNet.Installer
         //    doc.Root.Element("mscorlib").SetAttributeValue(nameof(UnityModManager), UnityModManager.version);
         //}
 
-        private static bool IsDirty(ModuleDefMD assembly)
-        {
-            return assembly.Types.FirstOrDefault(x => x.FullName == typeof(Marks.IsDirty).FullName || x.Name == typeof(UnityModManager).Name) != null;
-        }
-
-        private static void MakeDirty(ModuleDefMD assembly)
-        {
-            var moduleDef = ModuleDefMD.Load(typeof(Marks.IsDirty).Module);
-            var typeDef = moduleDef.Types.FirstOrDefault(x => x.FullName == typeof(Marks.IsDirty).FullName);
-            moduleDef.Types.Remove(typeDef);
-            assembly.Types.Add(typeDef);
-        }
 
         private bool TestWritePermissions()
         {
             var success = true;
 
-            success = Utils.IsDirectoryWritable(managedPath) && success;
-            success = Utils.IsFileWritable(managerAssemblyPath) && success;
-            success = Utils.IsFileWritable(GameInfo.filepathInGame) && success;
-
-            foreach (var file in libraryPaths)
+            if (selectedGameParams.InstallType == InstallType.DoorstopProxy)
             {
-                success = Utils.IsFileWritable(file) && success;
+                success &= Utils.RemoveReadOnly(doorstopPath);
+                success &= Utils.RemoveReadOnly(doorstopConfigPath);
+            }
+            else
+            {
+                success &= Utils.RemoveReadOnly(entryAssemblyPath);
+                if (injectedEntryAssemblyPath != entryAssemblyPath)
+                    success &= Utils.RemoveReadOnly(injectedEntryAssemblyPath);
+            }
+
+            if (Directory.Exists(managerPath))
+            {
+                foreach (var f in Directory.GetFiles(managerPath))
+                {
+                    success &= Utils.RemoveReadOnly(f);
+                }
+            }
+
+            if (!success)
+                return false;
+
+            success &= Utils.IsDirectoryWritable(managedPath);
+            success &= Utils.IsFileWritable(managerAssemblyPath);
+            success &= Utils.IsFileWritable(GameInfo.filepathInGame);
+
+            foreach (var file in libraryDestPaths)
+            {
+                success &= Utils.IsFileWritable(file);
             }
 
             //if (machineDoc != null)
@@ -1279,16 +1366,44 @@ namespace UnityModManagerNet.Installer
             //}
             if (selectedGameParams.InstallType == InstallType.DoorstopProxy)
             {
-                success = Utils.IsFileWritable(doorstopPath) && success;
+                success &= Utils.IsFileWritable(doorstopPath);
+                success &= Utils.IsFileWritable(doorstopConfigPath);
             }
             else
             {
-                success = Utils.IsFileWritable(entryAssemblyPath) && success;
+                success &= Utils.IsFileWritable(entryAssemblyPath);
                 if (injectedEntryAssemblyPath != entryAssemblyPath)
-                    success = Utils.IsFileWritable(injectedEntryAssemblyPath) && success;
+                    success &= Utils.IsFileWritable(injectedEntryAssemblyPath);
             }
 
             return success;
+        }
+
+        private bool TestCompatibility()
+        {
+            try
+            {
+                foreach (var f in new DirectoryInfo(gamePath).GetFiles("0Harmony.dll", SearchOption.AllDirectories))
+                {
+                    if (!f.FullName.EndsWith(Path.Combine("UnityModManager", "0Harmony.dll")))
+                    {
+                        //var asm = Assembly.ReflectionOnlyLoad(File.ReadAllBytes(f.FullName));
+                        //if (asm.GetName().Version < HARMONY_VER)
+                        var asm = ModuleDefMD.Load(File.ReadAllBytes(f.FullName));
+                        if (asm.Assembly.Version < HARMONY_VER_2)
+                        {
+                            Log.Print($"Game has extra library 0Harmony.dll in path {f.FullName}, which may not be compatible with UMM. Recommended to delete it.");
+                            return false;
+                        }
+                        Log.Print($"Game has extra library 0Harmony.dll in path {f.FullName}.");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+            }
+
+            return true;
         }
 
         private static bool RestoreOriginal(string file, string backup)
@@ -1319,15 +1434,17 @@ namespace UnityModManagerNet.Installer
                 Log.Print($"Deleting files from game...");
             }
 
-            foreach(var path in libraryPaths)
+            int i = 0;
+            foreach (var destpath in libraryDestPaths)
             {
-                var filename = Path.GetFileName(path);
+                var filename = Path.GetFileName(destpath);
                 if (action == Actions.Install)
                 {
-                    if (File.Exists(path))
+                    var sourcepath = librarySourcePaths[i++];
+                    if (File.Exists(destpath))
                     {
-                        var source = new FileInfo(filename);
-                        var dest = new FileInfo(path);
+                        var source = new FileInfo(sourcepath);
+                        var dest = new FileInfo(destpath);
                         if (dest.LastWriteTimeUtc == source.LastWriteTimeUtc)
                             continue;
 
@@ -1335,15 +1452,24 @@ namespace UnityModManagerNet.Installer
                     }
 
                     Log.Print($"  {filename}");
-                    File.Copy(filename, path, true);
+                    File.Copy(sourcepath, destpath, true);
                 }
                 else
                 {
-                    if (File.Exists(path))
+                    if (File.Exists(destpath))
                     {
                         Log.Print($"  {filename}");
-                        File.Delete(path);
+                        File.Delete(destpath);
                     }
+                }
+            }
+            if (action == Actions.Remove)
+            {
+                foreach (var file in Directory.GetFiles(managerPath, "*.dll"))
+                {
+                    var filename = Path.GetFileName(file);
+                    Log.Print($"  {filename}");
+                    File.Delete(file);
                 }
             }
         }
@@ -1379,7 +1505,8 @@ namespace UnityModManagerNet.Installer
                 case 1: // Mods
                     ReloadMods();
                     RefreshModList();
-                    if (selectedGame != null && !repositories.ContainsKey(selectedGame))
+                    if (selectedGame != null && !repositories.ContainsKey(selectedGame) && (param.UpdateCheckingMode == UpdateCheckingMode.Everytime
+                        || param.UpdateCheckingMode == UpdateCheckingMode.OnceDay && selectedGameParams.LastUpdateCheck.DayOfYear != DateTime.Now.DayOfYear))
                         CheckModUpdates();
                     break;
             }
@@ -1388,6 +1515,93 @@ namespace UnityModManagerNet.Installer
         private void notesTextBox_LinkClicked(object sender, LinkClickedEventArgs e)
         {
             Process.Start(e.LinkText);
+        }
+
+        private void extraFilesAutoButton_Click(object sender, EventArgs e)
+        {
+            if (!string.IsNullOrEmpty(selectedGame.ExtraFilesUrl))
+            {
+                var form = new DownloadExtraFiles(selectedGame.ExtraFilesUrl, gamePath);
+                var result = form.ShowDialog();
+                if (result == DialogResult.OK)
+                {
+                }
+            }
+        }
+
+        private void extraFilesManualButton_Click(object sender, EventArgs e)
+        {
+            if (!string.IsNullOrEmpty(selectedGame.ExtraFilesUrl))
+            {
+                Process.Start(selectedGame.ExtraFilesUrl);
+            }
+        }
+
+        private void textBoxApiKey_TextChanged(object sender, EventArgs e)
+        {
+            param.APIkey = textBoxApiKey.Text;
+        }
+
+        private void btnGetApiKey_Click(object sender, EventArgs e)
+        {
+            Process.Start("https://www.nexusmods.com/users/myaccount?tab=api");
+        }
+
+        private void updateCheckingMode_Click(object sender, EventArgs e)
+        {
+            var btn = (sender as RadioButton);
+            if (!btn.Checked)
+                return;
+
+            param.UpdateCheckingMode = (UpdateCheckingMode)Enum.Parse(typeof(UpdateCheckingMode), btn.Name);
+        }
+
+        private void btnCheckUpdates_Click(object sender, EventArgs e)
+        {
+            CheckModUpdates();
+        }
+
+        private void btnRemFirewallGame_Click(object sender, EventArgs e)
+        {
+            RunCmd($"netsh advfirewall firewall delete rule name=\"{selectedGame.GameExe}\"");
+        }
+
+        private void btnRemFirewallInstaller_Click(object sender, EventArgs e)
+        {
+            RunCmd($"netsh advfirewall firewall delete rule name=\"UnityModManager.exe\"");
+        }
+
+        private void RunCmd(string command)
+        {
+            Log.Print("cmd.exe " + command);
+
+            Process p = new Process();
+            p.StartInfo.UseShellExecute = false;
+            p.StartInfo.CreateNoWindow = true;
+            p.StartInfo.WindowStyle = ProcessWindowStyle.Hidden;
+            p.StartInfo.RedirectStandardError = true;
+            p.StartInfo.RedirectStandardOutput = true;
+            p.StartInfo.RedirectStandardInput = true;
+            p.StartInfo.StandardOutputEncoding = Encoding.GetEncoding(CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+            p.StartInfo.FileName = "cmd.exe";
+            p.StartInfo.Arguments = $"/c {command}";
+            p.OutputDataReceived += (a, b) => { if (!string.IsNullOrEmpty(b.Data)) Log.Print(b.Data); };
+            p.ErrorDataReceived += (a, b) => { if (!string.IsNullOrEmpty(b.Data)) Log.Print(b.Data); };
+            p.Start();
+            p.BeginErrorReadLine();
+            p.BeginOutputReadLine();
+            p.WaitForExit();
+        }
+
+        private void btnSetFolder_Click(object sender, EventArgs e)
+        {
+            var form = new SetFolder(selectedGameParams.Path);
+            var result = form.ShowDialog();
+            if (result == DialogResult.OK)
+            {
+                selectedGameParams.Path = form.textBox1.Text;
+                RefreshForm();
+            }
         }
     }
 }

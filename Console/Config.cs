@@ -3,14 +3,15 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Windows.Forms;
 using System.Xml.Serialization;
 using Newtonsoft.Json;
 
-namespace UnityModManagerNet.Installer
+namespace UnityModManagerNet.ConsoleInstaller
 {
     public enum ModStatus { NotInstalled, Installed }
     public enum InstallType { Assembly, DoorstopProxy, /*Config,*/ Count }
+
+    public enum UpdateCheckingMode { Manually, OnceDay, Everytime, Count }
 
     public class ModInfo : UnityModManager.ModInfo
     {
@@ -62,6 +63,9 @@ namespace UnityModManagerNet.Installer
         public string EntryPoint;
         public string StartingPoint;
         public string UIStartingPoint;
+        public string TextureReplacingPoint;
+        public string SessionStartPoint;
+        public string SessionStopPoint;
         public string GameVersionPoint;
         public string MinimalManagerVersion;
         public string OldPatchTarget;
@@ -70,6 +74,8 @@ namespace UnityModManagerNet.Installer
         /// </summary>
         public string Comment;
         //public string MachineConfig;
+        public string ExtraFilesUrl;
+        public string HarmonyVersion;
 
         public override string ToString()
         {
@@ -124,9 +130,10 @@ namespace UnityModManagerNet.Installer
 
         public static void Create()
         {
+            var filepath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, filename);
             try
             {
-                using (var writer = new StreamWriter(filename))
+                using (var writer = new StreamWriter(filepath))
                 {
                     var config = new Config()
                     {
@@ -157,14 +164,40 @@ namespace UnityModManagerNet.Installer
 
         public static Config Load()
         {
-            if (File.Exists(filename))
+            var filepath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, filename);
+            if (File.Exists(filepath))
             {
                 try
                 {
-                    using (var stream = File.OpenRead(filename))
+                    using (var stream = File.OpenRead(filepath))
                     {
                         var serializer = new XmlSerializer(typeof(Config));
                         var result = serializer.Deserialize(stream) as Config;
+
+                        foreach(var file in new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory).GetFiles("UnityModManagerConfig*.xml", SearchOption.TopDirectoryOnly))
+                        {
+                            if (file.Name != filename)
+                            {
+                                try
+                                {
+                                    using (var localStream = File.OpenRead(file.FullName))
+                                    {
+                                        var localResult = serializer.Deserialize(localStream) as Config;
+                                        if (localResult.GameInfo == null)
+                                            continue;
+                                        var concatanatedArray = new GameInfo[result.GameInfo.Length + localResult.GameInfo.Length];
+                                        result.GameInfo.CopyTo(concatanatedArray, 0);
+                                        localResult.GameInfo.CopyTo(concatanatedArray, result.GameInfo.Length);
+                                        result.GameInfo = concatanatedArray;
+                                    }
+                                }
+                                catch (Exception e)
+                                {
+                                    Log.Print(e.ToString());
+                                }
+                            }
+                        }
+
                         OnDeserialize(result);
                         return result;
                     }
@@ -196,9 +229,13 @@ namespace UnityModManagerNet.Installer
             public string Name;
             public string Path;
             public InstallType InstallType = InstallType.DoorstopProxy;
+            public DateTime LastUpdateCheck;
         }
 
+        public string APIkey;
+        public UpdateCheckingMode UpdateCheckingMode = UpdateCheckingMode.OnceDay; 
         public string LastSelectedGame;
+        public int WindowHeight;
         public List<GameParam> GameParams = new List<GameParam>();
 
         public const string filename = "Params.xml";
@@ -218,11 +255,11 @@ namespace UnityModManagerNet.Installer
             }
             return result;
         }
-    
+
         public void Sync(GameInfo[] gameInfos)
         {
             int i = 0;
-            while(i < GameParams.Count)
+            while (i < GameParams.Count)
             {
                 if (gameInfos.Any(x => x.Name == GameParams[i].Name))
                 {
@@ -237,7 +274,12 @@ namespace UnityModManagerNet.Installer
 
         public void Save()
         {
-            var path = Path.Combine(Application.LocalUserAppDataPath, filename);
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UnityModManagerNet");
+            if (!Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            var path = Path.Combine(dir, filename);
             try
             {
                 using (var writer = new StreamWriter(path))
@@ -254,7 +296,7 @@ namespace UnityModManagerNet.Installer
 
         public static Param Load()
         {
-            var path = Path.Combine(Application.LocalUserAppDataPath, filename);
+            var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UnityModManagerNet", filename);
             if (File.Exists(path))
             {
                 try
@@ -274,5 +316,5 @@ namespace UnityModManagerNet.Installer
         }
     }
 
-    
+
 }
